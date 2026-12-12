@@ -1,4 +1,4 @@
-## I2C IOStream plugin
+## GRBLHAL I2C IOStream plugin
 
 Adds an I2C IOStream to grblHAL. grblHAL is the I2C host, and an I2C device (for example the Expatria I2C/ESP32 module bridging to the Modulus pendant over ESP-NOW) is read and written through it.
 The device pulls the I2C strobe (KPSTR) low while it has data waiting. grblHAL then reads it, so there is no polling.
