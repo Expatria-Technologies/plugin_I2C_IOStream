@@ -24,10 +24,16 @@
 
   Device -> host: the device holds the strobe low while it has data waiting.
     The host reads exactly 32 bytes: [hdr][31 data]
-      hdr bits 0-5: COUNT of valid data bytes (0-31)
+      hdr bits 0-4: COUNT of valid data bytes (0-31)
+      hdr bit 5:    SEQ, toggled by the device for every new frame
       hdr bit 6:    HALT asserted on the device (informational)
       hdr bit 7:    MORE, further data is waiting after this frame
   Host -> device: the host writes [COUNT][data...], COUNT 1-31.
+    A single byte write [0] (COUNT 0) is a repeat request: the device sends
+    its last frame again on the next read. The host sends it after a failed
+    read, so a frame lost on the bus is not lost. A frame with the same SEQ
+    as the last one accepted, read right after a repeat request, is a repeat
+    of data already received and is discarded.
 
   The stream registers as the MPG stream with realtime character switching
   (CMD_MPG_MODE_TOGGLE, 0x8B), so the device can take control on demand.
@@ -60,13 +66,15 @@
 
 #define I2C_STREAM_FRAME_SIZE       32
 #define I2C_STREAM_MAX_DATA         (I2C_STREAM_FRAME_SIZE - 1)
-#define I2C_STREAM_HDR_COUNT        0x3F
+#define I2C_STREAM_HDR_COUNT        0x1F
+#define I2C_STREAM_HDR_SEQ          0x20
 #define I2C_STREAM_HDR_HALT         0x40
 #define I2C_STREAM_HDR_MORE         0x80
 
 #define I2C_STREAM_NACK_RETRY_MS    2       // retry a write the device NACKed (its receive buffer was full)
 #define I2C_STREAM_TX_TIMEOUT_MS    500     // drop output after this long without a successful write
 #define I2C_STREAM_RD_RETRY_MS      5       // retry a failed read while the strobe is still asserted
+#define I2C_STREAM_RD_RETRIES       10      // retries of a failed read after the strobe is released (lost frame)
 
 static stream_rx_buffer_t rxbuf = {0};
 static stream_tx_buffer_t txbuf = {0};
@@ -75,10 +83,12 @@ static volatile bool strobe_asserted = false;
 static volatile bool read_scheduled = false;
 static bool rx_disabled = false, rx_blocked = false, write_scheduled = false, connected = false, busy = false;
 static uint32_t last_tx_ok = 0;
+static bool rd_repeat = false;              // Last read failed, ask the device for that frame again.
+static uint_fast8_t rd_retries = 0;
 
 // Diagnostics, shown by $I.
 static struct {
-    uint32_t strobes, frames_rd, bytes_rd, rd_errors, frames_wr, bytes_wr, wr_nacks, wr_drops;
+    uint32_t strobes, frames_rd, bytes_rd, rd_errors, rd_repeats, rd_dups, frames_wr, bytes_wr, wr_nacks, wr_drops;
 } stats = {0};
 
 static enqueue_realtime_command_ptr enqueue_realtime_command = protocol_enqueue_realtime_command;
@@ -128,7 +138,7 @@ static int32_t i2cGetC (void)
     rxbuf.tail = BUFNEXT(tail, rxbuf);
 
     // A read was held back for lack of room and the device is still waiting.
-    if(rx_blocked && strobe_asserted && i2cRxFree() >= I2C_STREAM_MAX_DATA) {
+    if(rx_blocked && (strobe_asserted || rd_repeat) && i2cRxFree() >= I2C_STREAM_MAX_DATA) {
         rx_blocked = false;
         schedule_read();
     }
@@ -157,7 +167,7 @@ static bool i2cSuspendInput (bool suspend)
 
 static bool i2cDisableRx (bool disable)
 {
-    if((rx_disabled = disable) == false && strobe_asserted)
+    if((rx_disabled = disable) == false && (strobe_asserted || rd_repeat))
         schedule_read();
 
     return true;
@@ -194,30 +204,55 @@ static void rx_add (uint8_t c)
 // Read one frame, returns false on bus error. *more is set when the device flags more data.
 static bool read_frame (bool *more)
 {
+    static uint8_t last_seq = 0xFF;         // SEQ of the last frame accepted, none yet.
+
     uint8_t frame[I2C_STREAM_FRAME_SIZE];
+    bool repeated = false;
 
     *more = false;
+
+    if(rd_repeat) {
+        static const uint8_t repeat_request = 0;
+        if(!i2c_send(I2C_STREAM_ADDRESS, (uint8_t *)&repeat_request, 1, true)) {
+            stats.rd_errors++;
+            connected = false;
+            return false;
+        }
+        stats.rd_repeats++;
+        rd_repeat = false;
+        repeated = true;
+    }
 
     if(!i2c_receive(I2C_STREAM_ADDRESS, frame, sizeof(frame), true)) {
         stats.rd_errors++;
         connected = false;
+        rd_repeat = true;
         return false;
     }
 
     connected = true;
 
     uint_fast8_t count = frame[0] & I2C_STREAM_HDR_COUNT, idx;
+    bool has_data = count > 0;
+    uint8_t seq = frame[0] & I2C_STREAM_HDR_SEQ;
 
     if(count > I2C_STREAM_MAX_DATA)
         count = I2C_STREAM_MAX_DATA;
 
     stats.frames_rd++;
+
+    if(repeated && seq == last_seq) {       // Repeat of a frame already received (the failed read never reached
+        stats.rd_dups++;                    // the device), its data is discarded. Only a repeated frame can be
+        count = 0;                          // a duplicate, so a device restart (SEQ reset) loses nothing.
+    } else
+        last_seq = seq;
+
     stats.bytes_rd += count;
 
     for(idx = 1; idx <= count; idx++)
         rx_add(frame[idx]);
 
-    *more = !!(frame[0] & I2C_STREAM_HDR_MORE) && count > 0;
+    *more = !!(frame[0] & I2C_STREAM_HDR_MORE) && has_data;
 
     return true;
 }
@@ -329,8 +364,13 @@ static void write_task (void *data)
 {
     write_scheduled = false;
 
-    if(busy || txbuf.tail == txbuf.head)
+    if(txbuf.tail == txbuf.head)
         return;
+
+    if(busy) {                              // Re-entered during a blocking read, try again later.
+        schedule_write();
+        return;
+    }
 
     busy = true;
     bool ok = write_frame();
@@ -372,10 +412,13 @@ static void read_task (void *data)
     bool ok = read_frame(&more);
     busy = false;
 
-    if(ok && (more || strobe_asserted))
-        schedule_read();
-    else if(!ok && strobe_asserted && !read_scheduled) {
-        // The strobe is level-held, no new edge will come: retry the failed read shortly.
+    if(ok) {
+        rd_retries = 0;
+        if(more || strobe_asserted)
+            schedule_read();
+    } else if((strobe_asserted || rd_retries++ < I2C_STREAM_RD_RETRIES) && !read_scheduled) {
+        // Retry the failed read shortly: the strobe is level-held so no new edge will come, and
+        // if the device released it the lost frame is still to be fetched with a repeat request.
         read_scheduled = true;
         task_add_delayed(read_task, NULL, I2C_STREAM_RD_RETRY_MS);
     }
@@ -401,7 +444,7 @@ static void onReportOptions (bool newopt)
     on_report_options(newopt);
 
     if(!newopt) {
-        report_plugin("I2C stream", "0.03");
+        report_plugin("I2C stream", "0.04");
 
         hal.stream.write("[I2C STREAM:");
         hal.stream.write(connected ? "conn" : "noconn");
@@ -410,6 +453,8 @@ static void onReportOptions (bool newopt)
         hal.stream.write(",rd="); hal.stream.write(uitoa(stats.frames_rd));
         hal.stream.write("/"); hal.stream.write(uitoa(stats.bytes_rd));
         hal.stream.write(",rderr="); hal.stream.write(uitoa(stats.rd_errors));
+        hal.stream.write(",rdrep="); hal.stream.write(uitoa(stats.rd_repeats));
+        hal.stream.write(",rddup="); hal.stream.write(uitoa(stats.rd_dups));
         hal.stream.write(",wr="); hal.stream.write(uitoa(stats.frames_wr));
         hal.stream.write("/"); hal.stream.write(uitoa(stats.bytes_wr));
         hal.stream.write(",wrnack="); hal.stream.write(uitoa(stats.wr_nacks));
@@ -458,6 +503,8 @@ bool i2c_stream_init (void)
     bool more;
     if((connected = read_frame(&more)) && more)
         schedule_read();
+
+    rd_repeat = false;                      // Nothing to recover if the device did not answer the probe.
 
     return hal.driver_cap.mpg_mode;
 }
