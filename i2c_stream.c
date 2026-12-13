@@ -42,6 +42,11 @@
   schedules a foreground read, and reading continues frame by frame while
   the device keeps the strobe asserted (or flags MORE). Writes are
   scheduled when output is queued. No I2C traffic runs in the interrupt.
+
+  Writes use the driver's non-blocking (DMA) i2c_send() when it can report
+  whether the write was acknowledged (I2C_TX_RESULT, see the driver's i2c.h).
+  A frame stays in the output buffer until the device has acknowledged it,
+  so a NACKed write is sent again. Other drivers use blocking writes.
 */
 
 #include "driver.h"
@@ -53,6 +58,18 @@
 #endif
 
 #include <string.h>
+
+#if defined(__has_include)
+#if __has_include("i2c.h")
+#include "i2c.h"
+#endif
+#endif
+
+#if defined(I2C_TX_RESULT) && !defined(I2C_STREAM_TX_BLOCKING)
+#define I2C_STREAM_TX_DMA 1
+#else
+#define I2C_STREAM_TX_DMA 0
+#endif
 
 #include "grbl/hal.h"
 #include "grbl/task.h"
@@ -85,6 +102,21 @@ static bool rx_disabled = false, rx_blocked = false, write_scheduled = false, co
 static uint32_t last_tx_ok = 0;
 static bool rd_repeat = false;              // Last read failed, ask the device for that frame again.
 static uint_fast8_t rd_retries = 0;
+
+typedef enum {
+    Write_OK = 0,       // Frame sent (or started), or nothing to send.
+    Write_Nack,         // Device did not accept the frame, retry later.
+    Write_Pending       // Previous non-blocking write still on the bus.
+} write_status_t;
+
+#if I2C_STREAM_TX_DMA
+// The frame currently on the bus: txbuf.tail moves past it once acknowledged.
+static struct {
+    bool active;
+    uint_fast16_t start, end;
+    uint_fast8_t count;
+} wr_pending = {0};
+#endif
 
 // Diagnostics, shown by $I.
 static struct {
@@ -319,11 +351,53 @@ static void i2cWrite (const uint8_t *s, uint16_t length)
         i2cPutC(*ptr++);
 }
 
-// Write one frame of pending output, returns false on bus error.
-static bool write_frame (void)
+// Device did not accept a frame (NACK, receive buffer full): keep the data and retry
+// shortly, unless it has not accepted anything for a while or is already known to be absent.
+static void write_failed (void)
 {
+    stats.wr_nacks++;
+    if(!connected || hal.get_elapsed_ticks() - last_tx_ok > I2C_STREAM_TX_TIMEOUT_MS) {
+        stats.wr_drops += BUFCOUNT(txbuf.head, txbuf.tail, TX_BUFFER_SIZE);
+        txbuf.tail = txbuf.head;
+        connected = false;
+    }
+}
+
+static void write_acked (uint_fast16_t start, uint_fast16_t end, uint_fast8_t count)
+{
+    if(txbuf.tail == start)                 // Not flushed meanwhile.
+        txbuf.tail = end;
+    stats.frames_wr++;
+    stats.bytes_wr += count;
+    last_tx_ok = hal.get_elapsed_ticks();
+    connected = true;
+}
+
+// Write one frame of pending output.
+static write_status_t write_frame (void)
+{
+#if I2C_STREAM_TX_DMA
+    if(wr_pending.active) {
+        switch(i2c_tx_result()) {
+
+            case I2C_TxResult_Pending:
+                return Write_Pending;
+
+            case I2C_TxResult_OK:
+                wr_pending.active = false;
+                write_acked(wr_pending.start, wr_pending.end, wr_pending.count);
+                break;
+
+            default:
+                wr_pending.active = false;
+                write_failed();
+                return Write_Nack;
+        }
+    }
+#endif
+
     uint8_t frame[I2C_STREAM_FRAME_SIZE];
-    uint_fast16_t tail = txbuf.tail;
+    uint_fast16_t start = txbuf.tail, tail = start;
     uint_fast8_t count = 0;
 
     while(count < I2C_STREAM_MAX_DATA && tail != txbuf.head) {
@@ -332,29 +406,40 @@ static bool write_frame (void)
     }
 
     if(count == 0)
-        return true;
+        return Write_OK;
 
     frame[0] = count;
 
-    if(!i2c_send(I2C_STREAM_ADDRESS, frame, count + 1, true)) {
-        stats.wr_nacks++;
-        // Device busy (NACK): keep the data and retry shortly, unless it has
-        // not accepted anything for a while or is already known to be absent.
-        if(!connected || hal.get_elapsed_ticks() - last_tx_ok > I2C_STREAM_TX_TIMEOUT_MS) {
-            stats.wr_drops += BUFCOUNT(txbuf.head, txbuf.tail, TX_BUFFER_SIZE);
-            txbuf.tail = txbuf.head;
-            connected = false;
-        }
-        return false;
+#if I2C_STREAM_TX_DMA
+    // The driver copies the frame, the data stays in txbuf until acknowledged.
+    if(!i2c_send(I2C_STREAM_ADDRESS, frame, count + 1, false)) {
+        write_failed();
+        return Write_Nack;
     }
 
-    txbuf.tail = tail;
-    stats.frames_wr++;
-    stats.bytes_wr += count;
-    last_tx_ok = hal.get_elapsed_ticks();
-    connected = true;
+    wr_pending.start = start;
+    wr_pending.end = tail;
+    wr_pending.count = count;
+    wr_pending.active = true;
+#else
+    if(!i2c_send(I2C_STREAM_ADDRESS, frame, count + 1, true)) {
+        write_failed();
+        return Write_Nack;
+    }
 
-    return true;
+    write_acked(start, tail, count);
+#endif
+
+    return Write_OK;
+}
+
+static inline bool write_in_progress (void)
+{
+#if I2C_STREAM_TX_DMA
+    return wr_pending.active;
+#else
+    return false;
+#endif
 }
 
 // ---- Foreground tasks ----
@@ -364,7 +449,7 @@ static void write_task (void *data)
 {
     write_scheduled = false;
 
-    if(txbuf.tail == txbuf.head)
+    if(txbuf.tail == txbuf.head && !write_in_progress())
         return;
 
     if(busy) {                              // Re-entered during a blocking read, try again later.
@@ -373,11 +458,13 @@ static void write_task (void *data)
     }
 
     busy = true;
-    bool ok = write_frame();
+    write_status_t status = write_frame();
     busy = false;
 
-    if(txbuf.tail != txbuf.head) {
-        if(ok)
+    if(status == Write_Pending || write_in_progress())
+        schedule_write();                   // Collect the result of the write on the bus.
+    else if(txbuf.tail != txbuf.head) {
+        if(status == Write_OK)
             schedule_write();
         else if(!write_scheduled) {         // NACK: device receive buffer full, retry shortly.
             write_scheduled = true;
@@ -444,7 +531,7 @@ static void onReportOptions (bool newopt)
     on_report_options(newopt);
 
     if(!newopt) {
-        report_plugin("I2C stream", "0.04");
+        report_plugin("I2C stream", "0.05");
 
         hal.stream.write("[I2C STREAM:");
         hal.stream.write(connected ? "conn" : "noconn");
