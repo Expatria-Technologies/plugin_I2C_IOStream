@@ -81,6 +81,8 @@
 #define I2C_STREAM_ADDRESS 0x4A
 #endif
 
+#define I2C_STREAM_VERSION          "0.06"
+
 #define I2C_STREAM_FRAME_SIZE       32
 #define I2C_STREAM_MAX_DATA         (I2C_STREAM_FRAME_SIZE - 1)
 #define I2C_STREAM_HDR_COUNT        0x1F
@@ -98,6 +100,7 @@ static stream_tx_buffer_t txbuf = {0};
 
 static volatile bool strobe_asserted = false;
 static volatile bool read_scheduled = false;
+static bool active = false, strobe_in_use = false;  // Init result, reported by $I.
 static bool rx_disabled = false, rx_blocked = false, write_scheduled = false, connected = false, busy = false;
 static uint32_t last_tx_ok = 0;
 static bool rd_repeat = false;              // Last read failed, ask the device for that frame again.
@@ -531,7 +534,10 @@ static void onReportOptions (bool newopt)
     on_report_options(newopt);
 
     if(!newopt) {
-        report_plugin("I2C stream", "0.05");
+        report_plugin("I2C stream", active ? I2C_STREAM_VERSION : (strobe_in_use ? I2C_STREAM_VERSION " (strobe in use)" : I2C_STREAM_VERSION " (not started)"));
+
+        if(!active)
+            return;
 
         hal.stream.write("[I2C STREAM:");
         hal.stream.write(connected ? "conn" : "noconn");
@@ -573,11 +579,20 @@ bool i2c_stream_init (void)
         .set_enqueue_rt_handler = i2cSetRtHandler
     };
 
-    if(!(i2c_start().ok && hal.irq_claim && hal.irq_claim(IRQ_I2C_Strobe, 0, i2c_strobe_handler)))
-        return false;
-
     on_report_options = grbl.on_report_options;
     grbl.on_report_options = onReportOptions;
+
+    if(!i2c_start().ok)
+        return false;
+
+    // Another plugin, e.g. the I2C keypad when it answered at boot, may own the strobe.
+    // Both can be built in, the device found at boot is the one that runs.
+    if(!(hal.irq_claim && hal.irq_claim(IRQ_I2C_Strobe, 0, i2c_strobe_handler))) {
+        strobe_in_use = true;
+        return false;
+    }
+
+    active = true;
 
     last_tx_ok = hal.get_elapsed_ticks();
 
