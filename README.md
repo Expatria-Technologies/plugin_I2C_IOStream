@@ -18,7 +18,9 @@ In _my_machine.h_:
 //#define I2C_STREAM_ADDRESS 0x4A // 7-bit address of the device, default 0x4A.
 ```
 
-`I2C_STREAM_ENABLE` without `I2C_STROBE_ENABLE` is a compile error. The stream can't be combined with the I2C keypad plugin (it uses the same strobe) or with a UART MPG stream (`MPG_ENABLE`).
+`I2C_STREAM_ENABLE` without `I2C_STROBE_ENABLE` is a compile error, and so is combining it with a UART MPG stream (`MPG_ENABLE`).
+
+The I2C keypad plugin (`KEYPAD_ENABLE 1`) and the I2C display plugins can be built in as well, but the keypad and the stream can't run at the same time because they use the same strobe. The device found at boot is the one that runs: the keypad initialises first and takes the strobe only if it answers at its address (0x49). If it does, the stream doesn't start and `$I` shows `[PLUGIN:I2C stream v0.06 (strobe in use)]`.
 
 ### Wire protocol
 
@@ -44,7 +46,7 @@ No I2C traffic runs in interrupt context. The strobe interrupt schedules a foreg
 `$I` reports the plugin and a counters line:
 
 ```
-[PLUGIN:I2C stream v0.04]
+[PLUGIN:I2C stream v0.06]
 [I2C STREAM:conn,nostrobe,strobes=1,rd=2/1,rderr=0,rdrep=0,rddup=0,wr=13/361,wrnack=0,wrdrop=0,txq=0]
 ```
 
@@ -53,7 +55,7 @@ These are strobe edges seen, frames/bytes read, read errors, repeat requests sen
 ### Requirements
 
 * Core with `StreamType_I2C`, accepted by `stream_mpg_register()`, plus the `I2C_STREAM_ENABLE` options in _driver_opts.h_ and the `i2c_stream_init()` call in _plugins_init.h_.
-  For now this is the Expatria core fork, branch `claude/project-thread-haqay5`.
+  For now this is the Expatria core fork, branch `expatria-dev`.
 * A driver with the core I2C API (`i2c_start()`, `i2c_send()`, `i2c_receive()`) and `hal.irq_claim()` support for `IRQ_I2C_Strobe`.
 
 ### Adding it to a driver
