@@ -81,7 +81,7 @@
 #define I2C_STREAM_ADDRESS 0x4A
 #endif
 
-#define I2C_STREAM_VERSION          "0.06"
+#define I2C_STREAM_VERSION          "0.07"
 
 #define I2C_STREAM_FRAME_SIZE       32
 #define I2C_STREAM_MAX_DATA         (I2C_STREAM_FRAME_SIZE - 1)
@@ -223,9 +223,42 @@ static enqueue_realtime_command_ptr i2cSetRtHandler (enqueue_realtime_command_pt
     return prev;
 }
 
+// The MPG stream handler passes these directly to the core, which is not enough during a tool change.
+// Returns true if the character has been handled.
+static bool rx_tool_change (uint8_t c)
+{
+    switch(c) {
+
+        case CMD_CYCLE_START:
+        case CMD_CYCLE_START_LEGACY:
+            // Goes via the handler of the active stream, as from the keypad plugin: the tool change code
+            // traps cycle start there in order to complete the tool change before the job is resumed.
+            // Not while jogging, the tool change would then be completed from a moving position.
+            if(state_get() != STATE_JOG)
+                grbl.enqueue_realtime_command(c);
+            return true;
+
+        case CMD_JOG_CANCEL:
+            // The core handler flushes the input buffer of the active stream, before the sender has
+            // acknowledged the tool change that holds the next lines of the job. Only stop the motion.
+            // In MPG mode the input buffer is our own.
+            if(gc_state.flags.tool_change && !sys.mpg_mode) {
+                sys.flags.allow_pending_jog = Off;
+                if(state_get() == STATE_JOG)
+                    system_set_exec_state_flag(EXEC_MOTION_CANCEL);
+                if(grbl.on_jog_cancel)
+                    grbl.on_jog_cancel(state_get());
+                return true;
+            }
+            break;
+    }
+
+    return false;
+}
+
 static void rx_add (uint8_t c)
 {
-    if(!enqueue_realtime_command(c)) {
+    if(!rx_tool_change(c) && !enqueue_realtime_command(c)) {
         uint_fast16_t next_head = BUFNEXT(rxbuf.head, rxbuf);
         if(next_head == rxbuf.tail)
             rxbuf.overflow = true;

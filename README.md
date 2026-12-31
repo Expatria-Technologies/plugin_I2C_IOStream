@@ -7,6 +7,7 @@ The stream registers as the MPG stream with realtime character switching:
 
 * Outside MPG mode the main sender (USB, serial, Telnet, WebSocket) keeps control. Realtime commands from the device are acted on immediately (feed hold, cycle start, overrides, jog cancel, status report requests and so on), and replies to them go back to the device.
 * `0x8B` (`CMD_MPG_MODE_TOGGLE`) hands full control to the device, and sending it again hands control back. Taking control is only allowed when the controller is idle.
+* During a tool change cycle start from the device completes the change the same way as cycle start from the main sender does. It is ignored while jogging. Jog cancel stops the jog and leaves the input buffer of the main sender alone, that may hold the next lines of the job.
 
 ### Configuration
 
@@ -20,7 +21,7 @@ In _my_machine.h_:
 
 `I2C_STREAM_ENABLE` without `I2C_STROBE_ENABLE` is a compile error, and so is combining it with a UART MPG stream (`MPG_ENABLE`).
 
-The I2C keypad plugin (`KEYPAD_ENABLE 1`) and the I2C display plugins can be built in as well, but the keypad and the stream can't run at the same time because they use the same strobe. The device found at boot is the one that runs: the keypad initialises first and takes the strobe only if it answers at its address (0x49). If it does, the stream doesn't start and `$I` shows `[PLUGIN:I2C stream v0.06 (strobe in use)]`.
+The I2C keypad plugin (`KEYPAD_ENABLE 1`) and the I2C display plugins can be built in as well, but the keypad and the stream can't run at the same time because they use the same strobe. The device found at boot is the one that runs: the keypad initialises first and takes the strobe only if it answers at its address (0x49). If it does, the stream doesn't start and `$I` shows `[PLUGIN:I2C stream v0.07 (strobe in use)]`.
 
 ### Wire protocol
 
@@ -46,7 +47,7 @@ No I2C traffic runs in interrupt context. The strobe interrupt schedules a foreg
 `$I` reports the plugin and a counters line:
 
 ```
-[PLUGIN:I2C stream v0.06]
+[PLUGIN:I2C stream v0.07]
 [I2C STREAM:conn,nostrobe,strobes=1,rd=2/1,rderr=0,rdrep=0,rddup=0,wr=13/361,wrnack=0,wrdrop=0,txq=0]
 ```
 
