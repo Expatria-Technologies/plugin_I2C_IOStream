@@ -81,7 +81,7 @@
 #define I2C_STREAM_ADDRESS 0x4A
 #endif
 
-#define I2C_STREAM_VERSION          "0.07"
+#define I2C_STREAM_VERSION          "0.07-log"
 
 #define I2C_STREAM_FRAME_SIZE       32
 #define I2C_STREAM_MAX_DATA         (I2C_STREAM_FRAME_SIZE - 1)
@@ -148,6 +148,196 @@ static void schedule_write (void)
     }
 }
 
+// ---- TEST BUILD ONLY: log refused lines on the PC (USB) stream ----
+//
+// Each time grblHAL answers the device with "error:", these [MSG:I2C ...] lines are written:
+// - "read": the last characters the core took from the input buffer, {CAN} is a jog cancel;
+// - "frame": the last frames as they came over the bus, oldest first, with time, machine state
+//   and header. All bytes are shown, also those after COUNT, except zeros at the end.
+
+#define LOG_FRAMES  8
+#define LOG_CHARS   96
+
+typedef struct {
+    uint32_t ms;
+    sys_state_t state;
+    bool ok, used;
+    uint8_t data[I2C_STREAM_FRAME_SIZE];
+} log_frame_t;
+
+typedef struct {
+    log_frame_t frame[LOG_FRAMES];
+    uint_fast8_t next_frame;
+    uint8_t chars[LOG_CHARS];
+    uint_fast8_t next_char;
+} log_t;
+
+static log_t rec = {0}, shown;      // shown: copy taken when the line was refused
+static struct {
+    bool active, want_code;
+    uint_fast8_t step;
+    uint32_t ms, number, skipped;
+    sys_state_t state;
+    char code[8];
+} refused = {0};
+
+static void log_frame (const uint8_t *data, bool ok)
+{
+    log_frame_t *f = &rec.frame[rec.next_frame];
+
+    f->ms = hal.get_elapsed_ticks();
+    f->state = state_get();
+    f->ok = ok;
+    f->used = true;
+    memcpy(f->data, data, I2C_STREAM_FRAME_SIZE);
+    rec.next_frame = (rec.next_frame + 1) % LOG_FRAMES;
+}
+
+static void log_char (uint8_t c)
+{
+    rec.chars[rec.next_char] = c;
+    rec.next_char = (rec.next_char + 1) % LOG_CHARS;
+}
+
+static char *log_hex (char *s, uint8_t c)
+{
+    static const char hex[] = "0123456789ABCDEF";
+
+    *s++ = hex[c >> 4];
+    *s++ = hex[c & 0x0F];
+
+    return s;
+}
+
+static char *log_text (char *s, uint8_t c)
+{
+    if(c >= ' ' && c < 0x7F && c != '{' && c != '}' && c != '[' && c != ']')
+        *s++ = c;
+    else {
+        *s++ = '{';
+        if(c == ASCII_LF || c == ASCII_CR) {
+            *s++ = c == ASCII_LF ? 'L' : 'C';
+            *s++ = c == ASCII_LF ? 'F' : 'R';
+        } else if(c == ASCII_CAN) {
+            *s++ = 'C'; *s++ = 'A'; *s++ = 'N';
+        } else
+            s = log_hex(s, c);
+        *s++ = '}';
+    }
+
+    return s;
+}
+
+static char *log_str (char *s, const char *t)
+{
+    while(*t)
+        *s++ = *t++;
+
+    return s;
+}
+
+static const char *log_state (sys_state_t state)
+{
+    return state == STATE_IDLE ? "Idle" :
+            state == STATE_JOG ? "Jog" :
+             state == STATE_CYCLE ? "Run" :
+              state == STATE_HOLD ? "Hold" :
+               state == STATE_TOOL_CHANGE ? "Tool" :
+                state == STATE_ALARM ? "Alarm" : "other";
+}
+
+// Writes one line per run, in order not to hold up the stream.
+static void log_task (void *data)
+{
+    static char buf[LOG_CHARS * 5 + 80];
+
+    const io_stream_t *pc = stream_get_base();
+    char *s = log_str(buf, "[MSG:I2C ");
+    uint_fast8_t idx;
+    bool print = true;
+
+    if(refused.step == 0) {
+        s = log_str(s, "refused #");
+        s = log_str(s, uitoa(refused.number));
+        s = log_str(s, " error:");
+        s = log_str(s, refused.code);
+        s = log_str(s, " at ");
+        s = log_str(s, uitoa(refused.ms));
+        s = log_str(s, " ms, state ");
+        s = log_str(s, log_state(refused.state));
+        s = log_str(s, sys.mpg_mode ? ", MPG on" : ", MPG off");
+        s = log_str(s, ", bus errors ");
+        s = log_str(s, uitoa(stats.rd_errors));
+        s = log_str(s, ", not logged ");
+        s = log_str(s, uitoa(refused.skipped));
+    } else if(refused.step == 1) {
+        s = log_str(s, "read ");
+        for(idx = 0; idx < LOG_CHARS; idx++) {
+            uint8_t c = shown.chars[(shown.next_char + idx) % LOG_CHARS];
+            if(c)
+                s = log_text(s, c);
+        }
+    } else {
+        log_frame_t *f = &shown.frame[(shown.next_frame + refused.step - 2) % LOG_FRAMES];
+        if((print = f->used)) {
+            uint_fast8_t len = I2C_STREAM_FRAME_SIZE;
+            while(len > 1 && f->data[len - 1] == 0)
+                len--;
+            s = log_str(s, "frame ");
+            s = log_str(s, uitoa(f->ms));
+            *s++ = ' ';
+            s = log_str(s, log_state(f->state));
+            s = log_str(s, f->ok ? " hdr " : " FAILED hdr ");
+            s = log_hex(s, f->data[0]);
+            s = log_str(s, " count ");
+            s = log_str(s, uitoa(f->data[0] & I2C_STREAM_HDR_COUNT));
+            *s++ = ' ';
+            for(idx = 1; idx < len; idx++)
+                s = log_text(s, f->data[idx]);
+        }
+    }
+
+    if(print && pc) {
+        s = log_str(s, "]" ASCII_EOL);
+        *s = '\0';
+        pc->write(buf);
+    }
+
+    if(++refused.step < LOG_FRAMES + 2)
+        task_add_immediate(log_task, NULL);
+    else
+        refused.active = false;
+}
+
+// Called for all output to the device. The code is in the same string or in the next one.
+static void log_output (const char *s)
+{
+    if(!strncmp(s, "error:", 6)) {
+        if(refused.active) {
+            refused.skipped++;
+            return;
+        }
+        refused.active = refused.want_code = true;
+        refused.step = 0;
+        refused.number++;
+        refused.ms = hal.get_elapsed_ticks();
+        refused.state = state_get();
+        memcpy(&shown, &rec, sizeof(log_t));
+        s += 6;
+    }
+
+    if(refused.want_code && *s >= '0' && *s <= '9') {
+        uint_fast8_t n = 0;
+        while(n < sizeof(refused.code) - 1 && s[n] >= '0' && s[n] <= '9') {
+            refused.code[n] = s[n];
+            n++;
+        }
+        refused.code[n] = '\0';
+        refused.want_code = false;
+        task_add_immediate(log_task, NULL);
+    }
+}
+
 // ---- Receive (device -> host) ----
 
 static uint16_t i2cRxCount (void)
@@ -171,6 +361,7 @@ static int32_t i2cGetC (void)
 
     int32_t data = (int32_t)rxbuf.data[tail];
     rxbuf.tail = BUFNEXT(tail, rxbuf);
+    log_char((uint8_t)data);
 
     // A read was held back for lack of room and the device is still waiting.
     if(rx_blocked && (strobe_asserted || rd_repeat) && i2cRxFree() >= I2C_STREAM_MAX_DATA) {
@@ -293,12 +484,15 @@ static bool read_frame (bool *more)
 
     if(!i2c_receive(I2C_STREAM_ADDRESS, frame, sizeof(frame), true)) {
         stats.rd_errors++;
+        memset(frame, 0, sizeof(frame));
+        log_frame(frame, false);
         connected = false;
         rd_repeat = true;
         return false;
     }
 
     connected = true;
+    log_frame(frame, true);
 
     uint_fast8_t count = frame[0] & I2C_STREAM_HDR_COUNT, idx;
     bool has_data = count > 0;
@@ -374,6 +568,8 @@ static bool i2cPutC (const uint8_t c)
 static void i2cWriteS (const char *s)
 {
     uint8_t c, *ptr = (uint8_t *)s;
+
+    log_output(s);
 
     while((c = *ptr++) != '\0')
         i2cPutC(c);
